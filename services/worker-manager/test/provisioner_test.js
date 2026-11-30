@@ -470,6 +470,53 @@ helper.secrets.mockSuite(testing.suiteName(), [], (mock, skipping) => {
       monitor.manager.reset();
     });
 
+    test('terminate finishes the pool in progress and skips the rest', async () => {
+      for (const workerPoolId of ['pp/aa', 'pp/bb']) {
+        await WorkerPool.fromApi({
+          workerPoolId,
+          providerId: 'testing1',
+          previousProviderIds: [],
+          description: '',
+          created: new Date(),
+          lastModified: new Date(),
+          config: {},
+          owner: 'me@example.com',
+          emailOnError: false,
+          providerData: {},
+        }).create(helper.db);
+      }
+
+      // earlier tests leave a cached provisioner behind (possibly mid-loop)
+      helper.load.remove('provisioner');
+      const provider = (await helper.load('provisioner')).providers.get('testing1');
+      const originalProvision = provider.provision;
+      let started, release;
+      const startedPromise = new Promise(resolve => (started = resolve));
+      const releasePromise = new Promise(resolve => (release = resolve));
+      const provisioned = [];
+      provider.provision = async ({ workerPool }) => {
+        started();
+        await releasePromise;
+        provisioned.push(workerPool.workerPoolId);
+      };
+
+      try {
+        await helper.initiateProvisioner();
+        await startedPromise;
+
+        let terminated = false;
+        const terminating = helper.terminateProvisioner().then(() => (terminated = true));
+        await new Promise(resolve => setTimeout(resolve, 50));
+        assert(!terminated, 'terminate must wait for the pool in progress');
+
+        release();
+        await terminating;
+        assert.deepEqual(provisioned, ['pp/aa']);
+      } finally {
+        provider.provision = originalProvision;
+      }
+    });
+
     const healthWindowCases = [
       { name: 'the default window', healthWindowMinutes: undefined, workerPoolId: 'pp/hh', expected: 1 },
       { name: 'a configured window', healthWindowMinutes: 60, workerPoolId: 'pp/hh60', expected: 2 },

@@ -36,6 +36,13 @@ export class Provisioner {
     // we're the only one going at any given time
     this.provisioningLoopAlive = false;
 
+    // set by terminate() to let the loop finish the pool in progress
+    this.stopping = false;
+    // lib-iterate stops waiting for a handler after maxIterationTime,
+    // but the handler keeps running,
+    // so terminate() waits on this rather than relying on iterate.stop()
+    this.currentProvision = null;
+
     this.iterate = new Iterate({
       maxFailures: 10,
       watchdogTime: 0,
@@ -44,7 +51,12 @@ export class Provisioner {
       ...iterateConf,
       name: ownName,
       handler: async () => {
-        await this.provision();
+        this.currentProvision = this.provision();
+        try {
+          await this.currentProvision;
+        } finally {
+          this.currentProvision = null;
+        }
       },
       monitor,
     });
@@ -63,9 +75,15 @@ export class Provisioner {
   }
 
   /**
-   * Terminate the Provisioner
+   * Terminate the Provisioner.  Any pool being provisioned is finished (so a
+   * cloud create call is never left without its DB write), but no further
+   * pools are started.
    */
   async terminate() {
+    this.stopping = true;
+    if (this.currentProvision) {
+      await this.currentProvision.catch(() => {});
+    }
     await this.iterate.stop();
     await this.providers.forAll(p => p.terminate());
   }
@@ -139,6 +157,10 @@ export class Provisioner {
     );
 
     for (const workerPool of workerPools) {
+      if (this.stopping) {
+        this.monitor.notice('provisioner stopping, skipping remaining worker pools');
+        break;
+      }
       const elapsedTime = measureTime(1e9);
       const { providerId, previousProviderIds, workerPoolId } = workerPool;
 
